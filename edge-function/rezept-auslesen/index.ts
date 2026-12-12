@@ -7,7 +7,6 @@
 // Benötigtes Geheimnis (Edge Functions -> Secrets): ANTHROPIC_API_KEY
 // Optional: ANTHROPIC_MODEL (Standard: claude-opus-5-5, z. B. claude-haiku-5-5 für noch günstigere Kosten)
 
-import Anthropic from "npm:@anthropic-ai/sdk@1.20.0";
 import { createClient } from "npm:@supabase/supabase-js@2";
 
 const MODEL = Deno.env.get("ANTHROPIC_MODEL") ?? "claude-opus-5-5";
@@ -15,6 +14,7 @@ const SB_URL = Deno.env.get("SUPABASE_URL") ?? "https://aaudjtvgpfzmvlvyxoga.sup
 // Der Publishable Key ist öffentlich und darf hier stehen.
 const SB_KEY = Deno.env.get("SUPABASE_ANON_KEY") ?? "sb_publishable_mwE8OJuD2FVKVXpbfF6dSw_cAcKp7vH";
 const BUCKET = "rezepte";
+const API_URL = Deno.env.get("ANTHROPIC_API_URL") ?? "https://api.anthropic.com/v1/messages";
 
 const CORS = {
   "Access-Control-Allow-Origin": "*",
@@ -28,22 +28,9 @@ const json = (body: unknown, status = 200) =>
     headers: { ...CORS, "Content-Type": "application/json" },
   });
 
-const SCHEMA = {
-  type: "object",
-  properties: {
-    is_recipe: { type: "boolean" },
-    name: { type: "string" },
-    servings: { type: "integer" },
-    ingredients: { type: "array", items: { type: "string" } },
-    steps: { type: "string" },
-    tags: { type: "array", items: { type: "string" } },
-    link: { type: "string" },
-  },
-  required: ["is_recipe", "name", "servings", "ingredients", "steps", "tags", "link"],
-  additionalProperties: false,
-};
+const PROMPT = `Du liest Rezepte aus Fotos, Screenshots und PDFs. Lies das beigefügte Dokument und antworte ausschließlich mit einem JSON-Objekt, ohne Text davor oder danach und ohne Markdown-Zeichen.
 
-const PROMPT = `Du liest Rezepte aus Fotos, Screenshots und PDFs. Lies das beigefügte Dokument und trage das Rezept in die vorgegebenen Felder ein.
+Felder des JSON-Objekts: is_recipe (true/false), name (Text), servings (ganze Zahl), ingredients (Liste von Texten), steps (Text), tags (Liste von Texten), link (Text).
 
 Regeln:
 - is_recipe: false, wenn im Dokument kein Rezept zu erkennen ist. Dann bleiben die anderen Felder leer bzw. 0.
@@ -109,17 +96,27 @@ Deno.serve(async (req: Request) => {
       },
     };
 
-  // 3. Claude lesen lassen
-  const client = new Anthropic({ apiKey });
+  // 3. Claude lesen lassen (direkter Aufruf der Messages-API)
   try {
-    const res: any = await client.beta.messages.create({
-      model: MODEL,
-      max_tokens: 8000,
-      betas: ["server-side-fallback-2026-07-01"],
-      fallbacks: "default",
-      output_config: { effort: "low", format: { type: "json_schema", schema: SCHEMA } },
-      messages: [{ role: "user", content: [fileBlock, { type: "text", text: PROMPT }] }],
-    } as any);
+    const resp = await fetch(API_URL, {
+      method: "POST",
+      headers: {
+        "x-api-key": apiKey,
+        "anthropic-version": "2023-06-01",
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({
+        model: MODEL,
+        max_tokens: 8000,
+        messages: [{ role: "user", content: [fileBlock, { type: "text", text: PROMPT }] }],
+      }),
+    });
+    const res: any = await resp.json().catch(() => ({}));
+    if (!resp.ok) {
+      const err: any = new Error(String(res?.error?.message ?? resp.statusText));
+      err.status = resp.status;
+      throw err;
+    }
 
     if (res.stop_reason === "refusal") return json({ code: "refusal", error: "Claude hat die Anfrage abgelehnt" }, 422);
     if (res.stop_reason === "max_tokens") return json({ code: "truncated", error: "Antwort zu lang" }, 422);
@@ -127,7 +124,8 @@ Deno.serve(async (req: Request) => {
     const text = (res.content ?? []).filter((b: any) => b.type === "text").map((b: any) => b.text).join("");
     let r: any;
     try {
-      r = JSON.parse(text);
+      const mm = text.match(/\{[\s\S]*\}/);
+      r = JSON.parse(mm ? mm[0] : text);
     } catch (_) {
       return json({ code: "bad_answer", error: "Antwort nicht lesbar" }, 502);
     }
